@@ -49,6 +49,7 @@ unsafe fn ns_string(value: &str) -> Id {
     )
 }
 
+/// Decodes the `UTF8String` of an NSString/responder returned by a message.
 unsafe fn utf8_from_id(obj: Id) -> String {
     let function: unsafe extern "C" fn(Id, Sel) -> *const c_char =
         mem::transmute(objc_msgSend as *const ());
@@ -58,6 +59,15 @@ unsafe fn utf8_from_id(obj: Id) -> String {
     } else {
         std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
     }
+}
+
+/// Reads the text of a control (NSTextField) by first asking for its
+/// `stringValue` and then decoding the UTF8 of the returned NSString.
+/// Sending `UTF8String` directly to the control itself is an
+/// unrecognized-selector exception.
+unsafe fn control_text(control: Id) -> String {
+    let string_value = send0(control, selector("stringValue"));
+    utf8_from_id(string_value)
 }
 
 unsafe fn send0(receiver: Id, selector: Sel) -> Id {
@@ -337,7 +347,7 @@ pub fn open_settings_dialog() {
             let cmd_on = send_state(cmd_btn, selector("state")) != 0;
             let shift_on = send_state(shift_btn, selector("state")) != 0;
 
-            let key_str = utf8_from_id(key_field);
+            let key_str = control_text(key_field);
             let key_char = key_str.chars().next().unwrap_or('v');
             let lower = key_char.to_ascii_lowercase();
             if lower != 'v' && lower != '\n' {
@@ -356,7 +366,7 @@ pub fn open_settings_dialog() {
             };
 
             let speed = if send_state(pace_check, selector("state")) != 0 {
-                let rate_str = utf8_from_id(rate_field);
+                let rate_str = control_text(rate_field);
                 let rate: u16 = match rate_str.parse() {
                     Ok(r @ 1..=1000) => r,
                     _ => {
@@ -371,13 +381,7 @@ pub fn open_settings_dialog() {
 
             let login = send_state(login_check, selector("state")) != 0;
 
-            let overrides_str = {
-                let method = selector("string");
-                let function: unsafe extern "C" fn(Id, Sel) -> Id =
-                    mem::transmute(objc_msgSend as *const ());
-                let ns = function(tv, method);
-                utf8_from_id(ns)
-            };
+            let overrides_str = utf8_from_id(send0(tv, selector("string")));
             let overrides: Vec<OverrideRule> = match serde_json::from_str(&overrides_str) {
                 Ok(v) => v,
                 Err(e) => {
