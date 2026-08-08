@@ -238,6 +238,18 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         listen_access,
         post_access
     );
+    if let Some(path) = std::env::var_os("TCP_PERMS_DUMP") {
+        let _ = std::fs::write(
+            path,
+            format!(
+                "ax={} listen={} post={} pid={}\n",
+                MacBackend::ax_trusted(),
+                listen_access,
+                post_access,
+                std::process::id()
+            ),
+        );
+    }
     if !listen_access || !post_access {
         error!(
             "Accessibility permission is missing (listen={}, post={}); the shortcut will not \

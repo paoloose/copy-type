@@ -5,6 +5,7 @@ use std::{
     collections::BTreeMap,
     ffi::{CStr, CString, c_char, c_void},
     mem,
+    process::Command,
     ptr::null_mut,
     sync::{
         Mutex, OnceLock,
@@ -319,6 +320,7 @@ pub struct MacBackend {
     user_tag: i64,
     observer_lost: bool,
     held_keys: Vec<u16>,
+    script_mode: bool,
 }
 
 impl MacBackend {
@@ -358,6 +360,7 @@ impl MacBackend {
             user_tag,
             observer_lost: false,
             held_keys: Vec::new(),
+            script_mode: false,
         })
     }
 
@@ -491,6 +494,7 @@ impl MacBackend {
                 error: BackendError::PermissionRequired,
             };
         }
+        self.script_mode = unsafe { !CGPreflightPostEventAccess() };
         if max_batch == 0 {
             return typing_copypaste_platform::InjectionOutcome::Failed {
                 submitted_actions: 0,
@@ -737,6 +741,9 @@ impl PlatformBackend for MacBackend {
             .atoms
             .clone();
         let end = (start + max_actions).min(atoms.len());
+        if self.script_mode {
+            return self.inject_batch_script(&atoms[start..end], end, cancellation);
+        }
         for atom in atoms.iter().take(end).skip(start) {
             if cancellation.is_cancelled() {
                 return Ok(InjectionBatch {
@@ -767,6 +774,51 @@ impl PlatformBackend for MacBackend {
 }
 
 impl MacBackend {
+    fn inject_batch_script(
+        &mut self,
+        atoms: &[MacAtom],
+        total_atoms: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<InjectionBatch, BackendError> {
+        let mut lines = Vec::new();
+        for atom in atoms {
+            if cancellation.is_cancelled() {
+                return Ok(InjectionBatch {
+                    submitted_actions: atoms.len(),
+                    finished: false,
+                });
+            }
+            match atom {
+                MacAtom::Unicode(units) => {
+                    let text = String::from_utf16_lossy(units);
+                    lines.push(format!("keystroke {}", script_string(&text)));
+                }
+                MacAtom::Chord {
+                    key_code,
+                    modifiers,
+                } => {
+                    let flags = script_flags(*modifiers);
+                    if flags.is_empty() {
+                        lines.push(format!("key code {}", key_code));
+                    } else {
+                        lines.push(format!(
+                            "key code {} using {{{}}}",
+                            key_code,
+                            flags.join(", ")
+                        ));
+                    }
+                }
+            }
+        }
+        if let Err(error) = run_osascript("tell application \"System Events\"", &lines, "end tell") {
+            return Err(error);
+        }
+        Ok(InjectionBatch {
+            submitted_actions: atoms.len(),
+            finished: atoms.len() == total_atoms,
+        })
+    }
+
     unsafe fn emit_atom(&mut self, atom: &MacAtom) -> Result<(), BackendError> {
         match atom {
             MacAtom::Unicode(unicode) => {
@@ -927,6 +979,57 @@ fn key_code(key: LogicalKey) -> Option<u16> {
             _ => return None,
         },
     })
+}
+
+fn script_flags(modifiers: Modifiers) -> Vec<&'static str> {
+    let mut flags = Vec::new();
+    if modifiers.shift {
+        flags.push("shift down");
+    }
+    if modifiers.control {
+        flags.push("control down");
+    }
+    if modifiers.alt {
+        flags.push("option down");
+    }
+    if modifiers.meta {
+        flags.push("command down");
+    }
+    flags
+}
+
+fn script_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn run_osascript(head: &str, lines: &[String], tail: &str) -> Result<(), BackendError> {
+    let script = std::iter::once(head)
+        .chain(lines.iter().map(String::as_str))
+        .chain(std::iter::once(tail))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let output = Command::new("/usr/bin/osascript")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .map_err(|_| BackendError::SubmissionFailed)?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        eprintln!("osascript failed: {stderr}");
+        Err(BackendError::SubmissionFailed)
+    }
 }
 
 unsafe fn read_general_pasteboard() -> Result<String, BackendError> {
