@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Typing Copypaste" Manufacturer="Typing Copypaste" Version="0.1.0.0" UpgradeCode="7D6EE8C8-9BB9-4DB9-8A5C-2C0A52A2C2F1">
+    <MajorUpgrade DowngradeErrorMessage="A newer version is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="INSTALLFOLDER" Name="Typing Copypaste">
+        <Component Id="Application" Guid="*">
+          <File Id="TypingCopypasteExe" Source="target/release/typing-copypaste.exe" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <Feature Id="MainFeature" Title="Typing Copypaste" Level="1">
+      <ComponentRef Id="Application" />
+    </Feature>
+  </Package>
+</Wix>

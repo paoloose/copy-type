@@ -1,0 +1,27 @@
+[Unit]
+Description=Typing Copypaste restricted input helper
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/typing-copypaste/typing-copypaste-linux-helper
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=no
+DevicePolicy=closed
+DeviceAllow=/dev/input/event rw
+DeviceAllow=/dev/uinput rw
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+WatchdogSec=10
+Restart=on-failure
+RestartSec=1
+
+[Install]
+WantedBy=graphical-session.target

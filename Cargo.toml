@@ -1,0 +1,35 @@
+[workspace]
+members = [
+    "crates/app",
+    "crates/bench-driver",
+    "crates/core",
+    "crates/linux-helper-protocol",
+    "crates/linux-helper",
+    "crates/platform",
+    "crates/platform-linux",
+    "crates/platform-macos",
+    "crates/platform-windows",
+    "crates/test-target",
+    "crates/text-plan",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/pfloreco/typing-copypaste"
+
+[workspace.dependencies]
+log = "0.4.27"
+proptest = "1.9.0"
+serde = { version = "1.0.228", features = ["derive"] }
+thiserror = "2.0.18"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+rust_2018_idioms = { level = "deny", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }

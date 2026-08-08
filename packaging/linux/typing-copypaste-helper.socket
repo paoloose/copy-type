@@ -1,0 +1,10 @@
+[Unit]
+Description=Typing Copypaste helper socket
+
+[Socket]
+ListenStream=/run/typing-copypaste/helper.sock
+SocketMode=0660
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
