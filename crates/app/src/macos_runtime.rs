@@ -224,6 +224,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
              icon is available.",
             listen_access, post_access
         );
+        // Ask the OS to open the Accessibility pane pre-listed for this app.
+        // Without the grant, CGEventPost silently drops injected keystrokes.
+        let prompted = MacBackend::request_accessibility_access();
+        info!("Accessibility prompt requested (already trusted: {})", prompted);
     }
 
     let mut backend = match MacBackend::new() {

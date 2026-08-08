@@ -104,6 +104,9 @@ unsafe extern "C" {
     fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
     fn CGPreflightListenEventAccess() -> bool;
     fn CGPreflightPostEventAccess() -> bool;
+    fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrustedWithOptions(options: CFTypeRef) -> bool;
+    static kAXTrustedCheckOptionPrompt: CFTypeRef;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -116,7 +119,16 @@ unsafe extern "C" {
         port: CFMachPortRef,
         order: isize,
     ) -> CFRunLoopSourceRef;
+    fn CFDictionaryCreate(
+        allocator: CFTypeRef,
+        keys: *const CFTypeRef,
+        values: *const CFTypeRef,
+        num_values: isize,
+        key_callbacks: *const c_void,
+        value_callbacks: *const c_void,
+    ) -> CFTypeRef;
     static kCFRunLoopCommonModes: CFTypeRef;
+    static kCFBooleanTrue: CFTypeRef;
 }
 
 #[link(name = "Carbon", kind = "framework")]
@@ -382,6 +394,43 @@ impl MacBackend {
         unsafe { (CGPreflightListenEventAccess(), CGPreflightPostEventAccess()) }
     }
 
+    /// Whether CGEventPost can actually deliver keystrokes. When false, every
+    /// posted event is silently dropped, so injecting would "succeed" on our
+    /// side without anything reaching the frontmost app.
+    #[must_use]
+    fn can_post_events(&self) -> bool {
+        unsafe { CGPreflightPostEventAccess() }
+    }
+
+    /// Asks the user to grant Accessibility to this app. `AXIsProcessTrustedWithOptions`
+    /// with the prompt option opens the System Settings -> Privacy & Security ->
+    /// Accessibility pane with this app pre-listed, so the user can flip it on.
+    /// Returns true once the app is trusted (they may still need to click in the pane).
+    #[must_use]
+    pub fn request_accessibility_access() -> bool {
+        unsafe {
+            if AXIsProcessTrusted() {
+                return true;
+            }
+            let keys: [CFTypeRef; 1] = [kAXTrustedCheckOptionPrompt];
+            let values: [CFTypeRef; 1] = [kCFBooleanTrue];
+            let options = CFDictionaryCreate(
+                std::ptr::null_mut(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                1,
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+            if options.is_null() {
+                return false;
+            }
+            let trusted = AXIsProcessTrustedWithOptions(options);
+            CFRelease(options);
+            trusted
+        }
+    }
+
     pub fn install_cancellation_observer(&mut self) -> Result<(), BackendError> {
         let event_mask = 1_u64 << CG_EVENT_KEY_DOWN;
         let tap = unsafe {
@@ -425,6 +474,12 @@ impl MacBackend {
         cancellation: &CancellationToken,
         action_interval: Option<std::time::Duration>,
     ) -> typing_copypaste_platform::InjectionOutcome {
+        if !self.can_post_events() {
+            return typing_copypaste_platform::InjectionOutcome::Failed {
+                submitted_actions: 0,
+                error: BackendError::PermissionRequired,
+            };
+        }
         if max_batch == 0 {
             return typing_copypaste_platform::InjectionOutcome::Failed {
                 submitted_actions: 0,

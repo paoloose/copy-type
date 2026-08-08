@@ -86,6 +86,8 @@ pub enum BackendError {
     InvalidBatchSize,
     #[error("backend returned an invalid injection batch")]
     InvalidBatch,
+    #[error("accessibility permission to post events is not granted")]
+    PermissionRequired,
 }
 
 /// Independently reported platform services.
