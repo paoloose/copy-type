@@ -39,6 +39,8 @@ struct RuntimeState {
     settings_path: std::path::PathBuf,
     confirmation: Option<String>,
     shutdown: Option<Result<(), Box<dyn Error>>>,
+    ticks: u64,
+    last_permission_logged: Option<(bool, bool)>,
 }
 
 // Pointer to the heap-allocated RuntimeState. Touched only from the main
@@ -102,6 +104,19 @@ extern "C" fn runtime_timer(_timer: CFRunLoopTimerRef, _info: *mut c_void) {
 /// AppKit event loop owns all window/status-bar event delivery; this tick only
 /// drains the hotkey/tray channels and advances the state machine.
 fn run_tick(state: &mut RuntimeState) {
+    state.ticks += 1;
+    if state.ticks % 100 == 0 {
+        let (listen, post) = MacBackend::permission_status();
+        let trusted = MacBackend::ax_trusted();
+        if state.last_permission_logged != Some((listen, post)) {
+            state.last_permission_logged = Some((listen, post));
+            info!(
+                "Accessibility recheck: trusted={}, listen={}, post={}",
+                trusted, listen, post
+            );
+        }
+    }
+
     if let Some(msg) = state.confirmation.take() {
         show_confirm_window(&msg);
     }
@@ -217,6 +232,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     }
 
     let (listen_access, post_access) = MacBackend::permission_status();
+    error!(
+        "Accessibility status: AX trusted={}, listen={}, post={}",
+        MacBackend::ax_trusted(),
+        listen_access,
+        post_access
+    );
     if !listen_access || !post_access {
         error!(
             "Accessibility permission is missing (listen={}, post={}); the shortcut will not \
@@ -253,6 +274,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         settings,
         confirmation: None,
         shutdown: None,
+        ticks: 0,
+        last_permission_logged: None,
     });
     let ptr = Box::into_raw(state);
     RUNTIME.set(RuntimeStatePtr(ptr)).expect("runtime state already initialized");

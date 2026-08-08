@@ -9,6 +9,18 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Dedicated code-signing keychain (NOT the login keychain) so the
+# Accessibility grant survives rebuilds. Set up on first use.
+KEYCHAIN="$HOME/.config/typing-copypaste/code-signing.keychain-db"
+KEYCHAIN_PW="typingcopypaste2026"
+if [ ! -f "$KEYCHAIN" ]; then
+    bash "$ROOT/scripts/setup-macos-signing.sh" >/dev/null
+fi
+codesign_identity() {
+    security unlock-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN" >/dev/null 2>&1
+    security find-identity -p codesigning "$KEYCHAIN" 2>/dev/null \
+        | grep -oE '[0-9A-F]{40}' | head -1
+}
 BUNDLE="$ROOT/dist/TypingCopypaste.app"
 EXEC="$BUNDLE/Contents/MacOS/TypingCopypaste"
 PLIST_SRC="$ROOT/packaging/macos/Info.plist"
@@ -25,8 +37,9 @@ mkdir -p "$BUNDLE/Contents/MacOS"
 cp "$PLIST_SRC" "$BUNDLE/Contents/Info.plist"
 cp "$ROOT/target/release/typing-copypaste" "$EXEC"
 
-echo ">> Ad-hoc codesigning bundle"
-codesign --force --deep --sign - "$BUNDLE"
+echo ">> Codesigning bundle with stable dev identity"
+identity="$(codesign_identity)"
+codesign --force --deep --keychain "$KEYCHAIN" --sign "$identity" "$BUNDLE"
 
 echo ">> Writing LaunchAgent $AGENT_PLIST"
 mkdir -p "$AGENT_DIR"

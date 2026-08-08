@@ -394,12 +394,23 @@ impl MacBackend {
         unsafe { (CGPreflightListenEventAccess(), CGPreflightPostEventAccess()) }
     }
 
-    /// Whether CGEventPost can actually deliver keystrokes. When false, every
-    /// posted event is silently dropped, so injecting would "succeed" on our
-    /// side without anything reaching the frontmost app.
+    /// Whether CGEventPost can actually deliver keystrokes. We use the
+    /// umbrella Accessibility check rather than CGPreflightPostEventAccess:
+    /// on current macOS the preflight for a LaunchAgent-run app can report
+    /// false even when the process is genuinely trusted (the preflight is
+    /// keyed to a different responsible-process context). AXIsProcessTrusted
+    /// reflects the grant that back audited event posting, and requesting via
+    /// that flag is what actually unblocks injection.
     #[must_use]
     fn can_post_events(&self) -> bool {
-        unsafe { CGPreflightPostEventAccess() }
+        unsafe { CGPreflightPostEventAccess() || Self::ax_trusted() }
+    }
+
+    /// Whether the app is trusted by macOS Accessibility (the umbrella check
+    /// behind both the listen and post preflight queries).
+    #[must_use]
+    pub fn ax_trusted() -> bool {
+        unsafe { AXIsProcessTrusted() }
     }
 
     /// Asks the user to grant Accessibility to this app. `AXIsProcessTrustedWithOptions`
