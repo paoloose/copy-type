@@ -135,10 +135,21 @@ pub fn analyze_warnings(
     let source_scalar_count = plan.source().scalar_count();
     let action_count = plan.actions().len();
     let mut reasons = Vec::new();
+    let special_character_count = plan
+        .source()
+        .as_str()
+        .chars()
+        .filter(|&scalar| scalar != '\n' && (!scalar.is_ascii() || scalar.is_control()))
+        .count();
 
     if plan.source_newline_count() > 0 {
         reasons.push(WarningReason::SourceContainsNewlines {
             count: plan.source_newline_count(),
+        });
+    }
+    if special_character_count > 0 {
+        reasons.push(WarningReason::SourceContainsSpecialCharacters {
+            count: special_character_count,
         });
     }
 
@@ -437,6 +448,21 @@ mod tests {
                 .as_slice(),
             [WarningReason::LongPacedRun { .. }]
         ));
+    }
+
+    #[test]
+    fn warns_for_non_ascii_and_control_characters_but_not_newlines() {
+        let plan = compile("a\tb\n€", &[]).expect("valid plan");
+
+        assert_eq!(
+            analyze_warnings(&plan, TypingSpeed::Unthrottled)
+                .expect("valid speed")
+                .reasons,
+            vec![
+                WarningReason::SourceContainsNewlines { count: 1 },
+                WarningReason::SourceContainsSpecialCharacters { count: 2 },
+            ]
+        );
     }
 
     #[test]

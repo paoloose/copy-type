@@ -276,6 +276,9 @@ pub enum WarningReason {
     SourceContainsNewlines {
         count: usize,
     },
+    SourceContainsSpecialCharacters {
+        count: usize,
+    },
     LongUnthrottledRun {
         action_count: usize,
     },

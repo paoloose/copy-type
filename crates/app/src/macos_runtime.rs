@@ -516,12 +516,14 @@ fn notify(notification: Notification, confirmation: &mut Option<String>) {
         Notification::PreparationFailed(failure) => warn!("Preparation failed: {:?}", failure),
         Notification::ConfirmationRequired(analysis) => {
             info!(
-                "Confirmation required: {} actions, {} newlines",
-                analysis.action_count, analysis.source_newline_count
+                "Confirmation required: {} actions, {} warning(s)",
+                analysis.action_count,
+                analysis.reasons.len()
             );
             *confirmation = Some(format!(
-                "{} actions, {} newlines.\n\nPress Ctrl+Alt+V again to confirm.",
-                analysis.action_count, analysis.source_newline_count
+                "{} actions require confirmation.\n\n{}\n\nPress Ctrl+Alt+V again to confirm.",
+                analysis.action_count,
+                warning_summary(analysis)
             ));
         }
         Notification::RuntimeFailure => error!("Runtime failure"),
@@ -551,6 +553,31 @@ fn prepare_run(
             backend: backend.id().clone(),
         },
     })
+}
+
+fn warning_summary(analysis: &typing_copypaste_text_plan::WarningAnalysis) -> String {
+    analysis
+        .reasons
+        .iter()
+        .map(|reason| match reason {
+            typing_copypaste_platform::WarningReason::SourceContainsNewlines { count } => {
+                format!("- {count} newline(s)")
+            }
+            typing_copypaste_platform::WarningReason::SourceContainsSpecialCharacters { count } => {
+                format!("- {count} special character(s)")
+            }
+            typing_copypaste_platform::WarningReason::LongUnthrottledRun { action_count } => {
+                format!("- long unthrottled run ({action_count} actions)")
+            }
+            typing_copypaste_platform::WarningReason::LongPacedRun {
+                action_count,
+                actions_per_second,
+            } => {
+                format!("- long paced run ({action_count} actions at {actions_per_second}/second)")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn active_run_id(machine: &Machine) -> Option<typing_copypaste_core::RunId> {
