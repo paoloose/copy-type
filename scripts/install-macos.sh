@@ -21,7 +21,9 @@ codesign_identity() {
     security find-identity -p codesigning "$KEYCHAIN" 2>/dev/null \
         | grep -oE '[0-9A-F]{40}' | head -1
 }
-BUNDLE="$ROOT/dist/TypingCopypaste.app"
+# Keep the launched bundle at a stable path. macOS privacy grants are associated
+# with the installed application identity, not an arbitrary build directory.
+BUNDLE="/Applications/Typing Copypaste.app"
 EXEC="$BUNDLE/Contents/MacOS/TypingCopypaste"
 PLIST_SRC="$ROOT/packaging/macos/Info.plist"
 LABEL="com.typingcopypaste.app"

@@ -120,6 +120,14 @@ impl Machine {
             {
                 self.begin_stopping(run, false, false, true)
             }
+            (State::Typing(run), Event::ActivationObserved) => {
+                // Pressing the activation chord again during typing cancels the
+                // committed run. This is the permission-light cancellation path:
+                // the Carbon hotkey callback fires without any Accessibility or
+                // AppleEvents grant, so a second shortcut press always cancels
+                // even when the any-key event observer is unavailable.
+                self.begin_stopping(run, false, false, true)
+            }
             (State::Typing(run), Event::InjectionFinished { run_id, result })
                 if run.id == run_id =>
             {

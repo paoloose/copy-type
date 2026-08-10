@@ -5,6 +5,7 @@ use std::error::Error;
 use std::ffi::{CString, c_char, c_void};
 use std::mem;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use log::{debug, error, info, warn};
 use typing_copypaste_core::{
@@ -53,6 +54,7 @@ unsafe impl Sync for RuntimeStatePtr {}
 struct RuntimeStatePtr(*mut RuntimeState);
 
 static RUNTIME: OnceLock<RuntimeStatePtr> = OnceLock::new();
+static REQ_PERMISSION_OPENED: AtomicBool = AtomicBool::new(false);
 
 type CFRunLoopTimerCallBack = extern "C" fn(CFRunLoopTimerRef, *mut c_void) -> ();
 
@@ -114,6 +116,12 @@ fn run_tick(state: &mut RuntimeState) {
                 "Accessibility recheck: trusted={}, listen={}, post={}",
                 trusted, listen, post
             );
+        }
+        if listen && !state.backend.cancellation_observer_ready() {
+            match state.backend.install_cancellation_observer() {
+                Ok(()) => info!("Cancellation observer installed; ESC cancellation ready"),
+                Err(error) => warn!("Cancellation observer retry failed: {error:?}"),
+            }
         }
     }
 
@@ -250,17 +258,23 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             ),
         );
     }
-    if !listen_access || !post_access {
+    if !listen_access {
+        error!("Input Monitoring permission is missing; requesting it so physical ESC can cancel.");
+        let granted = MacBackend::request_listen_event_access();
+        info!("Input Monitoring access requested (granted now: {granted})");
+    }
+    if !post_access {
+        if !MacBackend::ax_trusted() {
+            error!("Accessibility permission is missing; requesting the Accessibility prompt.");
+            let trusted = MacBackend::request_accessibility_access();
+            info!("Accessibility access requested (trusted now: {trusted})");
+        }
         error!(
-            "Accessibility permission is missing (listen={}, post={}); the shortcut will not \
-             work until it is granted in System Settings. The app stays running so the tray \
-             icon is available.",
-            listen_access, post_access
+            "Accessibility post permission is missing; CGEventPost injection will be \
+             unavailable until it is granted. Requesting it now."
         );
-        // Ask the OS to open the Accessibility pane pre-listed for this app.
-        // Without the grant, CGEventPost silently drops injected keystrokes.
-        let prompted = MacBackend::request_accessibility_access();
-        info!("Accessibility prompt requested (already trusted: {})", prompted);
+        let granted = MacBackend::request_post_event_access();
+        info!("Post-event access requested (granted now: {granted})");
     }
 
     let mut backend = match MacBackend::new() {
@@ -290,7 +304,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         last_permission_logged: None,
     });
     let ptr = Box::into_raw(state);
-    RUNTIME.set(RuntimeStatePtr(ptr)).expect("runtime state already initialized");
+    RUNTIME
+        .set(RuntimeStatePtr(ptr))
+        .expect("runtime state already initialized");
 
     // Keep the tray alive for the whole run (dropping it removes the status item).
     std::mem::forget(tray);
@@ -367,6 +383,12 @@ fn handle_backend_event(machine: &mut Machine, event: MacEvent) -> Vec<Effect> {
                 effects.extend(machine.reduce(Event::ShortcutRearmed { run_id }));
             }
         }
+        MacEvent::EscapePressed => {
+            info!("Escape pressed, cancelling active run");
+            if let Some(run_id) = active_run_id(machine) {
+                effects.extend(machine.reduce(Event::ExternalKeyDown { run_id }));
+            }
+        }
         MacEvent::ExternalKeyDown => {
             debug!("External key press detected");
             if let Some(run_id) = active_run_id(machine) {
@@ -376,6 +398,53 @@ fn handle_backend_event(machine: &mut Machine, event: MacEvent) -> Vec<Effect> {
         MacEvent::ObserverLost => {
             warn!("Event tap observer lost");
             effects.extend(machine.reduce(Event::BackendLost));
+        }
+        MacEvent::InjectionFinished { run_id, outcome } => {
+            let result = match outcome {
+                typing_copypaste_platform::InjectionOutcome::Completed { submitted_actions } => {
+                    info!("Injection completed: {} actions", submitted_actions);
+                    InjectionResult::Completed
+                }
+                typing_copypaste_platform::InjectionOutcome::Cancelled { submitted_actions } => {
+                    info!("Injection cancelled after {} actions", submitted_actions);
+                    InjectionResult::Cancelled
+                }
+                typing_copypaste_platform::InjectionOutcome::Failed {
+                    submitted_actions,
+                    error,
+                } => {
+                    if error == typing_copypaste_platform::BackendError::PermissionRequired {
+                        if !REQ_PERMISSION_OPENED.swap(true, Ordering::SeqCst) {
+                            error!(
+                                "Injection denied: the Accessibility (post events) \
+                                 permission is missing ({} actions submitted); requesting it.",
+                                submitted_actions
+                            );
+                            let granted = MacBackend::request_post_event_access();
+                            info!(
+                                "Requested the post events permission (granted now: {granted}). \
+                                 Grant it to Typing Copypaste, then press Ctrl+Alt+V again."
+                            );
+                        } else {
+                            warn!(
+                                "Injection still denied ({} actions): permission prompt \
+                                 already shown. Grant it and press Ctrl+Alt+V again.",
+                                submitted_actions
+                            );
+                        }
+                    } else {
+                        error!(
+                            "Injection failed after {} actions: {:?}",
+                            submitted_actions, error
+                        );
+                    }
+                    InjectionResult::Failed(typing_copypaste_core::InjectionFailure::BackendError)
+                }
+            };
+            effects.extend(machine.reduce(Event::InjectionFinished {
+                run_id: typing_copypaste_core::RunId(run_id),
+                result,
+            }));
         }
     }
     effects
@@ -441,44 +510,30 @@ fn execute_effects(
                 let speed = run_speed(machine, run_id)
                     .unwrap_or(typing_copypaste_platform::TypingSpeed::Unthrottled);
                 debug!("Injecting {} actions at {:?}", action_count, speed);
-                let outcome = backend.inject_prepared(
+                // Off-load the typed sequence to a worker thread so the run-loop
+                // keeps processing hotkey/tap events while typing is in flight.
+                // The chord-cancel path (a second shortcut press) remains
+                // permission-light: it cancels this token, and the worker reports
+                // the outcome back as MacEvent::InjectionFinished.
+                if let Err(error) = backend.inject_prepared_async(
+                    run_id.0,
                     native_plan,
                     action_count,
                     speed.batch_size(),
                     &token,
                     speed.action_interval(),
-                );
-                let result = match outcome {
-                    typing_copypaste_platform::InjectionOutcome::Completed {
-                        submitted_actions,
-                    } => {
-                        info!("Injection completed: {} actions", submitted_actions);
-                        InjectionResult::Completed
-                    }
-                    typing_copypaste_platform::InjectionOutcome::Cancelled {
-                        submitted_actions,
-                    } => {
-                        info!("Injection cancelled after {} actions", submitted_actions);
-                        InjectionResult::Cancelled
-                    }
-                    typing_copypaste_platform::InjectionOutcome::Failed {
-                        submitted_actions,
-                        error,
-                    } => {
-                        error!(
-                            "Injection failed after {} actions: {:?}",
-                            submitted_actions, error
-                        );
-                        InjectionResult::Failed(
-                            typing_copypaste_core::InjectionFailure::BackendError,
-                        )
-                    }
-                };
-                let follow_up = machine.reduce(Event::InjectionFinished { run_id, result });
-                execute_effects(machine, backend, settings, follow_up, confirmation)?;
+                ) {
+                    error!("Failed to start async injection: {:?}", error);
+                    let result = InjectionResult::Failed(
+                        typing_copypaste_core::InjectionFailure::BackendError,
+                    );
+                    let follow_up = machine.reduce(Event::InjectionFinished { run_id, result });
+                    execute_effects(machine, backend, settings, follow_up, confirmation)?;
+                }
             }
             Effect::CancelInjection { run_id } => {
                 info!("Cancelling injection (run {})", run_id.0);
+                backend.cancel_active_injection();
             }
             Effect::ReleaseSyntheticState { run_id } => {
                 debug!("Releasing synthetic state (run {})", run_id.0);

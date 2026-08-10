@@ -110,7 +110,8 @@ impl Tray {
                     pixels[i + 2] = 0xB8;
                     pixels[i + 3] = 0xE6;
                 }
-                let inside_mask = x >= ox && y >= oy
+                let inside_mask = x >= ox
+                    && y >= oy
                     && x - ox < w
                     && y - oy < h
                     && mask[(((y - oy) / scale as u32) * mask_width + (x - ox) / scale as u32)

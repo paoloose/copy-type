@@ -325,7 +325,13 @@ pub fn open_settings_dialog() {
         keep(scroll);
 
         let margin = 4.0;
-        let tv = alloc_frame("NSTextView", margin, margin, 308.0 - 2.0 * margin, 142.0 - 2.0 * margin);
+        let tv = alloc_frame(
+            "NSTextView",
+            margin,
+            margin,
+            308.0 - 2.0 * margin,
+            142.0 - 2.0 * margin,
+        );
         send1_bool(tv, selector("setEditable:"), 1);
         send1_bool(tv, selector("setSelectable:"), 1);
 

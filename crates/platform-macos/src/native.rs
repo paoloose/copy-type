@@ -17,8 +17,8 @@ use std::{
 
 use typing_copypaste_platform::{
     BackendError, BackendId, BackendReadiness, BackendServices, CancellationToken, InjectionBatch,
-    LogicalAction, LogicalKey, MAX_CLIPBOARD_BYTES, Modifiers, NativePlan, PlatformBackend,
-    PreflightFailure, Shortcut, ShortcutKey,
+    InjectionOutcome, LogicalAction, LogicalKey, MAX_CLIPBOARD_BYTES, Modifiers, NativePlan,
+    PlatformBackend, PreflightFailure, Shortcut, ShortcutKey,
 };
 
 type CFTypeRef = *mut c_void;
@@ -53,6 +53,7 @@ const SHIFT_KEY: u32 = 0x0200;
 const COMMAND_KEY: u32 = 0x0100;
 const CG_EVENT_FLAG_MASK_CONTROL: u64 = 1 << 18;
 const CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 1 << 19;
+const ESCAPE_KEY_CODE: u32 = 53;
 
 #[repr(C)]
 struct EventTypeSpec {
@@ -105,9 +106,10 @@ unsafe extern "C" {
     fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
     fn CGPreflightListenEventAccess() -> bool;
     fn CGPreflightPostEventAccess() -> bool;
+    fn CGRequestListenEventAccess() -> bool;
+    fn CGRequestPostEventAccess() -> bool;
     fn AXIsProcessTrusted() -> bool;
     fn AXIsProcessTrustedWithOptions(options: CFTypeRef) -> bool;
-    static kAXTrustedCheckOptionPrompt: CFTypeRef;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -130,6 +132,7 @@ unsafe extern "C" {
     ) -> CFTypeRef;
     static kCFRunLoopCommonModes: CFTypeRef;
     static kCFBooleanTrue: CFTypeRef;
+    static kAXTrustedCheckOptionPrompt: CFTypeRef;
 }
 
 #[link(name = "Carbon", kind = "framework")]
@@ -176,9 +179,14 @@ unsafe extern "C" {
 pub enum MacEvent {
     ShortcutPressed,
     ShortcutReleased,
+    EscapePressed,
     ExternalKeyDown,
     TriggerKeyDown,
     ObserverLost,
+    InjectionFinished {
+        run_id: u64,
+        outcome: InjectionOutcome,
+    },
 }
 
 static HOTKEY_EVENTS: OnceLock<Mutex<Option<mpsc::Sender<MacEvent>>>> = OnceLock::new();
@@ -231,21 +239,23 @@ unsafe extern "C" fn event_tap_callback(
             }
             return event;
         }
-        if let Some(token) = ACTIVE_CANCELLATION
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-            .ok()
-            .and_then(|guard| guard.clone())
-        {
-            token.cancel();
-        }
-        if let Some(sender) = HOTKEY_EVENTS
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-            .ok()
-            .and_then(|guard| guard.clone())
-        {
-            let _ = sender.send(MacEvent::ExternalKeyDown);
+        if keycode == i64::from(ESCAPE_KEY_CODE) {
+            if let Some(token) = ACTIVE_CANCELLATION
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone())
+            {
+                token.cancel();
+            }
+            if let Some(sender) = HOTKEY_EVENTS
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone())
+            {
+                let _ = sender.send(MacEvent::EscapePressed);
+            }
         }
     }
     event
@@ -273,12 +283,13 @@ unsafe extern "C" fn hotkey_handler(
         &mut actual_size,
         (&mut output as *mut EventHotKeyIdOutput).cast(),
     );
-    if status != NO_ERR || output.id.signature != u32::from_be_bytes(*b"TCVP") {
+    if status != NO_ERR {
         return status;
     }
-
-    let event_kind = GetEventKind(event);
-    let event = match event_kind {
+    if output.id.signature != u32::from_be_bytes(*b"TCVP") {
+        return NO_ERR;
+    }
+    let event = match GetEventKind(event) {
         EVENT_HOT_KEY_PRESSED => MacEvent::ShortcutPressed,
         EVENT_HOT_KEY_RELEASED => MacEvent::ShortcutReleased,
         _ => return NO_ERR,
@@ -374,9 +385,13 @@ impl MacBackend {
             MacEvent::ShortcutReleased => {
                 self.shortcut_released = true;
             }
-            MacEvent::ExternalKeyDown => {}
+            MacEvent::EscapePressed | MacEvent::ExternalKeyDown => {}
             MacEvent::ObserverLost => {
                 self.observer_lost = true;
+            }
+            MacEvent::InjectionFinished { .. } => {
+                // The run is over; stop intercepting Escape so it behaves
+                // normally system-wide until the next injection.
             }
         }
         Some(event)
@@ -397,16 +412,30 @@ impl MacBackend {
         unsafe { (CGPreflightListenEventAccess(), CGPreflightPostEventAccess()) }
     }
 
-    /// Whether CGEventPost can actually deliver keystrokes. We use the
-    /// umbrella Accessibility check rather than CGPreflightPostEventAccess:
-    /// on current macOS the preflight for a LaunchAgent-run app can report
-    /// false even when the process is genuinely trusted (the preflight is
-    /// keyed to a different responsible-process context). AXIsProcessTrusted
-    /// reflects the grant that back audited event posting, and requesting via
-    /// that flag is what actually unblocks injection.
+    pub fn request_listen_event_access() -> bool {
+        unsafe { CGRequestListenEventAccess() }
+    }
+
     #[must_use]
-    fn can_post_events(&self) -> bool {
-        unsafe { CGPreflightPostEventAccess() || Self::ax_trusted() }
+    pub fn cancellation_observer_ready(&self) -> bool {
+        self.tap.is_some() && !self.observer_lost
+    }
+
+    /// Whether CGEventPost can deliver keystrokes. This requires the macOS
+    /// "post" accessibility sub-permission (queried by CGPreflightPostEventAccess),
+    /// which the modern API can request on demand. CGEventPost is preferred
+    /// over the System Events/osascript path because it involves no AppleEvents
+    /// Automation permission at all.
+    #[must_use]
+    pub fn can_post_events() -> bool {
+        unsafe { CGPreflightPostEventAccess() }
+    }
+
+    /// Prompts for the macOS "post events" (input) permission via the modern
+    /// TCC dialog. Returns true once posting is permitted.
+    #[must_use]
+    pub fn request_post_event_access() -> bool {
+        unsafe { CGRequestPostEventAccess() }
     }
 
     /// Whether the app is trusted by macOS Accessibility (the umbrella check
@@ -416,18 +445,13 @@ impl MacBackend {
         unsafe { AXIsProcessTrusted() }
     }
 
-    /// Asks the user to grant Accessibility to this app. `AXIsProcessTrustedWithOptions`
-    /// with the prompt option opens the System Settings -> Privacy & Security ->
-    /// Accessibility pane with this app pre-listed, so the user can flip it on.
-    /// Returns true once the app is trusted (they may still need to click in the pane).
-    #[must_use]
     pub fn request_accessibility_access() -> bool {
         unsafe {
             if AXIsProcessTrusted() {
                 return true;
             }
-            let keys: [CFTypeRef; 1] = [kAXTrustedCheckOptionPrompt];
-            let values: [CFTypeRef; 1] = [kCFBooleanTrue];
+            let keys = [kAXTrustedCheckOptionPrompt];
+            let values = [kCFBooleanTrue];
             let options = CFDictionaryCreate(
                 std::ptr::null_mut(),
                 keys.as_ptr(),
@@ -480,6 +504,51 @@ impl MacBackend {
         }
     }
 
+    fn ensure_hotkey_handler(&mut self) -> Result<(), BackendError> {
+        if self.handler.is_some() {
+            return Ok(());
+        }
+        let target = unsafe { GetApplicationEventTarget() };
+        let event_types = [
+            EventTypeSpec {
+                event_class: EVENT_CLASS_KEYBOARD,
+                event_kind: EVENT_HOT_KEY_PRESSED,
+            },
+            EventTypeSpec {
+                event_class: EVENT_CLASS_KEYBOARD,
+                event_kind: EVENT_HOT_KEY_RELEASED,
+            },
+        ];
+        let mut handler = null_mut();
+        let status = unsafe {
+            InstallEventHandler(
+                target,
+                hotkey_handler,
+                event_types.len() as u32,
+                event_types.as_ptr(),
+                null_mut(),
+                &mut handler,
+            )
+        };
+        if status != NO_ERR {
+            return Err(BackendError::Unavailable);
+        }
+        self.handler = Some(handler);
+        Ok(())
+    }
+
+    /// Cancels the token armed for the current run. Called from the run loop
+    /// when the machine reduces the chord-cancel path (a second shortcut press
+    /// during typing). The Carbon hotkey callback always fires, so this remains
+    /// permission-light even when the any-key event observer is unavailable.
+    pub fn cancel_active_injection(&mut self) {
+        if let Ok(mut guard) = ACTIVE_CANCELLATION.get_or_init(|| Mutex::new(None)).lock()
+            && let Some(token) = guard.take()
+        {
+            token.cancel();
+        }
+    }
+
     pub fn inject_prepared(
         &mut self,
         plan: NativePlan,
@@ -488,18 +557,21 @@ impl MacBackend {
         cancellation: &CancellationToken,
         action_interval: Option<std::time::Duration>,
     ) -> typing_copypaste_platform::InjectionOutcome {
-        if !self.can_post_events() {
-            return typing_copypaste_platform::InjectionOutcome::Failed {
-                submitted_actions: 0,
-                error: BackendError::PermissionRequired,
-            };
-        }
-        self.script_mode = unsafe { !CGPreflightPostEventAccess() };
+        // CGEventPost is the preferred injector: it types into the focused app
+        // and needs only the macOS Accessibility "post events" permission (no
+        // AppleEvents Automation grant at all). System Events is the fallback
+        // when that permission is not available.
+        self.script_mode = !Self::can_post_events();
         if max_batch == 0 {
             return typing_copypaste_platform::InjectionOutcome::Failed {
                 submitted_actions: 0,
                 error: BackendError::InvalidBatchSize,
             };
+        }
+        if self.script_mode
+            && let Some(interval) = action_interval
+        {
+            return self.inject_script_paced(plan, action_count, interval, cancellation);
         }
         let mut submitted_actions = 0;
         while submitted_actions < action_count {
@@ -549,6 +621,299 @@ impl MacBackend {
             }
         }
         typing_copypaste_platform::InjectionOutcome::Completed { submitted_actions }
+    }
+
+    /// Like `inject_prepared`, but off-loaded to a detached worker thread so the
+    /// main run-loop (Carbon hotkey handler, event tap) keeps processing events
+    /// mid-injection. The outcome is re-delivered to the run loop as
+    /// `MacEvent::InjectionFinished`. The caller must have armed the cancellation
+    /// observer token beforehand; `CancelInjection` cancels that same token.
+    pub fn inject_prepared_async(
+        &mut self,
+        run_id: u64,
+        plan: NativePlan,
+        action_count: usize,
+        max_batch: usize,
+        cancellation: &CancellationToken,
+        action_interval: Option<std::time::Duration>,
+    ) -> Result<(), BackendError> {
+        let Some(atoms) = self
+            .plans
+            .get(&plan.0)
+            .map(|mac_plan| mac_plan.atoms.clone())
+        else {
+            return Err(BackendError::Unavailable);
+        };
+        let user_tag = self.user_tag;
+        let sender = match HOTKEY_EVENTS
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+        {
+            Some(sender) => sender,
+            _ => return Err(BackendError::Unavailable),
+        };
+        let token = cancellation.clone();
+        std::thread::spawn(move || {
+            let mut worker = InjectionWorker::new(atoms, user_tag);
+            let outcome = worker.run(action_count, max_batch, &token, action_interval);
+            let _ = sender.send(MacEvent::InjectionFinished { run_id, outcome });
+        });
+        Ok(())
+    }
+}
+
+/// Self-contained injection state owned by a detached worker. It holds its own
+/// CoreGraphics event source (CGEventSourceRef is not shared across threads)
+/// so the main run loop is never blocked while typing is in flight.
+struct InjectionWorker {
+    source: CGEventSourceRef,
+    atoms: Vec<MacAtom>,
+    user_tag: i64,
+    held_keys: Vec<u16>,
+}
+
+impl InjectionWorker {
+    fn new(atoms: Vec<MacAtom>, user_tag: i64) -> Self {
+        let source = unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE) };
+        Self {
+            source,
+            atoms,
+            user_tag,
+            held_keys: Vec::new(),
+        }
+    }
+
+    fn run(
+        &mut self,
+        action_count: usize,
+        max_batch: usize,
+        cancellation: &CancellationToken,
+        action_interval: Option<std::time::Duration>,
+    ) -> InjectionOutcome {
+        if max_batch == 0 {
+            return InjectionOutcome::Failed {
+                submitted_actions: 0,
+                error: BackendError::InvalidBatchSize,
+            };
+        }
+        // Mirror inject_prepared: when post-event access is unavailable, fall
+        // back to System Events via one osascript invocation so a missing
+        // permission never silently types nothing.
+        if !MacBackend::can_post_events() {
+            if let Some(interval) = action_interval {
+                return self.inject_script_paced(action_count, interval, cancellation);
+            }
+            return self.inject_script_unthrottled(action_count, cancellation);
+        }
+        let mut submitted_actions = 0;
+        let atoms = self.atoms.clone();
+        while submitted_actions < action_count {
+            if cancellation.is_cancelled() {
+                self.cancel_injection();
+                return InjectionOutcome::Cancelled { submitted_actions };
+            }
+            let start = submitted_actions;
+            let end = (start + max_batch).min(action_count);
+            for atom in atoms.iter().take(end).skip(start) {
+                if cancellation.is_cancelled() {
+                    self.cancel_injection();
+                    return InjectionOutcome::Cancelled { submitted_actions };
+                }
+                let result = unsafe { self.emit_atom(atom) };
+                if let Err(error) = result {
+                    let _ = self.release_held_keys();
+                    return InjectionOutcome::Failed {
+                        submitted_actions,
+                        error,
+                    };
+                }
+                submitted_actions += 1;
+            }
+            let batch_len = end - start;
+            if let Some(interval) = action_interval
+                && submitted_actions < action_count
+            {
+                let deadline =
+                    std::time::Instant::now() + interval.saturating_mul(batch_len as u32);
+                while std::time::Instant::now() < deadline {
+                    if cancellation.is_cancelled() {
+                        self.cancel_injection();
+                        return InjectionOutcome::Cancelled { submitted_actions };
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        }
+        InjectionOutcome::Completed { submitted_actions }
+    }
+
+    unsafe fn emit_atom(&mut self, atom: &MacAtom) -> Result<(), BackendError> {
+        match atom {
+            MacAtom::Unicode(unicode) => {
+                let down = CGEventCreateKeyboardEvent(self.source, 0, true);
+                if down.is_null() {
+                    return Err(BackendError::SubmissionFailed);
+                }
+                CGEventKeyboardSetUnicodeString(down, unicode.len(), unicode.as_ptr());
+                CGEventSetIntegerValueField(down, K_CG_EVENT_SOURCE_USER_DATA, self.user_tag);
+                CGEventPost(K_CG_HID_EVENT_TAP, down);
+                CFRelease(down);
+
+                let up = CGEventCreateKeyboardEvent(self.source, 0, false);
+                if !up.is_null() {
+                    CGEventKeyboardSetUnicodeString(up, unicode.len(), unicode.as_ptr());
+                    CGEventSetIntegerValueField(up, K_CG_EVENT_SOURCE_USER_DATA, self.user_tag);
+                    CGEventPost(K_CG_HID_EVENT_TAP, up);
+                    CFRelease(up);
+                }
+                Ok(())
+            }
+            MacAtom::Chord {
+                key_code,
+                modifiers,
+            } => {
+                let modifier_codes = modifier_codes(*modifiers);
+                for code in modifier_codes.iter().copied() {
+                    self.held_keys.push(code);
+                    post_key(self.source, code, true, self.user_tag)?;
+                }
+                self.held_keys.push(*key_code);
+                post_key(self.source, *key_code, true, self.user_tag)?;
+                post_key(self.source, *key_code, false, self.user_tag)?;
+                self.held_keys.retain(|held| held != key_code);
+                for code in modifier_codes.iter().rev().copied() {
+                    post_key(self.source, code, false, self.user_tag)?;
+                    self.held_keys.retain(|held| held != &code);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn cancel_injection(&mut self) {
+        let _ = self.release_held_keys();
+    }
+
+    fn inject_script_paced(
+        &mut self,
+        action_count: usize,
+        interval: std::time::Duration,
+        cancellation: &CancellationToken,
+    ) -> InjectionOutcome {
+        let atoms = self.atoms.clone();
+        let delay = interval.as_secs_f64();
+        let mut lines = Vec::with_capacity(2 * atoms.len());
+        for (index, atom) in atoms.iter().enumerate() {
+            if cancellation.is_cancelled() {
+                return InjectionOutcome::Cancelled {
+                    submitted_actions: 0,
+                };
+            }
+            if index > 0 {
+                lines.push(format!("delay {}", delay));
+            }
+            match atom {
+                MacAtom::Unicode(units) => {
+                    let text = String::from_utf16_lossy(units);
+                    lines.push(format!("keystroke {}", script_string(&text)));
+                }
+                MacAtom::Chord {
+                    key_code,
+                    modifiers,
+                } => {
+                    let flags = script_flags(*modifiers);
+                    if flags.is_empty() {
+                        lines.push(format!("key code {}", key_code));
+                    } else {
+                        lines.push(format!(
+                            "key code {} using {{{}}}",
+                            key_code,
+                            flags.join(", ")
+                        ));
+                    }
+                }
+            }
+        }
+        match run_osascript("tell application \"System Events\"", &lines, "end tell") {
+            Ok(()) => InjectionOutcome::Completed {
+                submitted_actions: action_count,
+            },
+            Err(error) => InjectionOutcome::Failed {
+                submitted_actions: 0,
+                error,
+            },
+        }
+    }
+
+    fn inject_script_unthrottled(
+        &mut self,
+        action_count: usize,
+        cancellation: &CancellationToken,
+    ) -> InjectionOutcome {
+        let mut lines = Vec::new();
+        for atom in self.atoms.iter() {
+            if cancellation.is_cancelled() {
+                return InjectionOutcome::Cancelled {
+                    submitted_actions: 0,
+                };
+            }
+            match atom {
+                MacAtom::Unicode(units) => {
+                    let text = String::from_utf16_lossy(units);
+                    lines.push(format!("keystroke {}", script_string(&text)));
+                }
+                MacAtom::Chord {
+                    key_code,
+                    modifiers,
+                } => {
+                    let flags = script_flags(*modifiers);
+                    if flags.is_empty() {
+                        lines.push(format!("key code {}", key_code));
+                    } else {
+                        lines.push(format!(
+                            "key code {} using {{{}}}",
+                            key_code,
+                            flags.join(", ")
+                        ));
+                    }
+                }
+            }
+        }
+        match run_osascript("tell application \"System Events\"", &lines, "end tell") {
+            Ok(()) => InjectionOutcome::Completed {
+                submitted_actions: action_count,
+            },
+            Err(error) => InjectionOutcome::Failed {
+                submitted_actions: 0,
+                error,
+            },
+        }
+    }
+
+    fn release_held_keys(&mut self) -> Result<(), BackendError> {
+        let held = std::mem::take(&mut self.held_keys);
+        let mut failure = None;
+        for key_code in held.into_iter().rev() {
+            let result = unsafe { post_key(self.source, key_code, false, self.user_tag) };
+            if result.is_err() {
+                failure = Some(BackendError::CleanupFailed);
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for InjectionWorker {
+    fn drop(&mut self) {
+        let _ = self.release_held_keys();
+        if !self.source.is_null() {
+            unsafe { CFRelease(self.source) };
+        }
     }
 }
 
@@ -629,33 +994,7 @@ impl PlatformBackend for MacBackend {
     fn register_shortcut(&mut self, shortcut: Shortcut) -> Result<(), BackendError> {
         let (key_code, modifiers) = shortcut_parts(shortcut).ok_or(BackendError::Unavailable)?;
         let target = unsafe { GetApplicationEventTarget() };
-        if self.handler.is_none() {
-            let event_types = [
-                EventTypeSpec {
-                    event_class: EVENT_CLASS_KEYBOARD,
-                    event_kind: EVENT_HOT_KEY_PRESSED,
-                },
-                EventTypeSpec {
-                    event_class: EVENT_CLASS_KEYBOARD,
-                    event_kind: EVENT_HOT_KEY_RELEASED,
-                },
-            ];
-            let mut handler = null_mut();
-            let status = unsafe {
-                InstallEventHandler(
-                    target,
-                    hotkey_handler,
-                    event_types.len() as u32,
-                    event_types.as_ptr(),
-                    null_mut(),
-                    &mut handler,
-                )
-            };
-            if status != NO_ERR {
-                return Err(BackendError::Unavailable);
-            }
-            self.handler = Some(handler);
-        }
+        self.ensure_hotkey_handler()?;
         let mut hot_key = null_mut();
         let status = unsafe {
             RegisterEventHotKey(
@@ -742,7 +1081,7 @@ impl PlatformBackend for MacBackend {
             .clone();
         let end = (start + max_actions).min(atoms.len());
         if self.script_mode {
-            return self.inject_batch_script(&atoms[start..end], end, cancellation);
+            return self.inject_batch_script(&atoms[start..end], end, atoms.len(), cancellation);
         }
         for atom in atoms.iter().take(end).skip(start) {
             if cancellation.is_cancelled() {
@@ -774,9 +1113,68 @@ impl PlatformBackend for MacBackend {
 }
 
 impl MacBackend {
+    fn inject_script_paced(
+        &mut self,
+        plan: NativePlan,
+        action_count: usize,
+        interval: std::time::Duration,
+        cancellation: &CancellationToken,
+    ) -> typing_copypaste_platform::InjectionOutcome {
+        let Some(mac_plan) = self.plans.get(&plan.0) else {
+            return typing_copypaste_platform::InjectionOutcome::Failed {
+                submitted_actions: 0,
+                error: BackendError::Unavailable,
+            };
+        };
+        let atoms = mac_plan.atoms.clone();
+        let delay = interval.as_secs_f64();
+        let mut lines = Vec::with_capacity(2 * atoms.len());
+        for (index, atom) in atoms.iter().enumerate() {
+            if index > 0 {
+                lines.push(format!("delay {}", delay));
+            }
+            match atom {
+                MacAtom::Unicode(units) => {
+                    let text = String::from_utf16_lossy(units);
+                    lines.push(format!("keystroke {}", script_string(&text)));
+                }
+                MacAtom::Chord {
+                    key_code,
+                    modifiers,
+                } => {
+                    let flags = script_flags(*modifiers);
+                    if flags.is_empty() {
+                        lines.push(format!("key code {}", key_code));
+                    } else {
+                        lines.push(format!(
+                            "key code {} using {{{}}}",
+                            key_code,
+                            flags.join(", ")
+                        ));
+                    }
+                }
+            }
+        }
+        if cancellation.is_cancelled() {
+            return typing_copypaste_platform::InjectionOutcome::Cancelled {
+                submitted_actions: 0,
+            };
+        }
+        match run_osascript("tell application \"System Events\"", &lines, "end tell") {
+            Ok(()) => typing_copypaste_platform::InjectionOutcome::Completed {
+                submitted_actions: action_count,
+            },
+            Err(error) => typing_copypaste_platform::InjectionOutcome::Failed {
+                submitted_actions: 0,
+                error,
+            },
+        }
+    }
+
     fn inject_batch_script(
         &mut self,
         atoms: &[MacAtom],
+        end: usize,
         total_atoms: usize,
         cancellation: &CancellationToken,
     ) -> Result<InjectionBatch, BackendError> {
@@ -810,12 +1208,10 @@ impl MacBackend {
                 }
             }
         }
-        if let Err(error) = run_osascript("tell application \"System Events\"", &lines, "end tell") {
-            return Err(error);
-        }
+        run_osascript("tell application \"System Events\"", &lines, "end tell")?;
         Ok(InjectionBatch {
             submitted_actions: atoms.len(),
-            finished: atoms.len() == total_atoms,
+            finished: end == total_atoms,
         })
     }
 
@@ -1028,6 +1424,12 @@ fn run_osascript(head: &str, lines: &[String], tail: &str) -> Result<(), Backend
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
         eprintln!("osascript failed: {stderr}");
+        // macOS revokes the System Events keystroke grant silently (error
+        // 1002). That is a permission problem, not a submission problem, so
+        // the runtime can re-prompt instead of treating it as fatal.
+        if stderr.contains("1002") || stderr.contains("not allowed to send keystrokes") {
+            return Err(BackendError::PermissionRequired);
+        }
         Err(BackendError::SubmissionFailed)
     }
 }
