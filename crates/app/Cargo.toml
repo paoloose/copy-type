@@ -17,7 +17,7 @@ typing-copypaste-text-plan = { path = "../text-plan" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 typing-copypaste-platform-macos = { path = "../platform-macos" }
-tray-icon = { version = "0.24.2", default-features = false }
+tray-icon = { version = "0.25.0", default-features = false }
 [target.'cfg(windows)'.dependencies]
 typing-copypaste-platform-windows = { path = "../platform-windows" }
 
